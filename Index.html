@@ -184,7 +184,7 @@
 ========================================================= */
 
 const OWNER_PIN = "73194"; // change this PIN as needed, share only with owner/MD
-const SHEETS_URL = "https://script.google.com/macros/s/AKfycbwYZufGawNW3aub1i7BLfEnTwcEM7ssy5rRpQ1wBvUdu8KgdMzyfC3_YKk9vRNix60VLQ/exec";
+const SHEETS_URL = "https://script.google.com/macros/s/AKfycbxbmsKR65XITx742a8pdtj34vpKQI_pWY6JV4dzYAH-DFlYbo-2A-43u6KQ4g3SH8YB/exec";
 
 async function saveCandidateToSheet(candidateRecord) {
   // Apps Script web apps don't return readable CORS responses to fetch(),
@@ -207,6 +207,7 @@ async function saveCandidateToSheet(candidateRecord) {
       aiFailureCount: candidateRecord.aiFailureCount,
       photo: candidateRecord.photo || "",
       copyFlag: candidateRecord.copyFlag || "",
+      styleFlag: candidateRecord.styleFlag || "",
       location: candidateRecord.location || ""
     })
   });
@@ -683,6 +684,7 @@ function OwnerDetail(){
     </div>
     ${c.aiFailureCount ? `<div class="err-box">AI had ${c.aiFailureCount} issue(s) generating or grading questions during this interview. Some questions/scores below may be auto-filled fallbacks — please review manually before relying on this verdict.</div>` : ``}
     ${c.copyFlag ? `<div class="err-box">⚠️ Possible copied answer(s) detected: ${escapeHtml(c.copyFlag)}</div>` : ``}
+    ${c.styleFlag ? `<div class="err-box">📋 Worth a manual look (style-based hint, not proof): ${escapeHtml(c.styleFlag)}</div>` : ``}
     ${c.location ? `<p class="sub" style="margin:0 0 12px;">📍 ${c.location.startsWith('http') ? `<a href="${c.location}" target="_blank">View location on map</a>` : escapeHtml(c.location)}</p>` : ``}
     <div class="result-banner ${verdictClass}">
       <div style="font-size:12px; text-transform:uppercase; letter-spacing:0.08em; color:var(--ink-soft);">Final verdict</div>
@@ -960,6 +962,49 @@ async function detectCopying(qaLog, ownName) {
   }
 }
 
+// NOTE: This is a heuristic, best-effort check — it CANNOT verify whether an
+// answer was actually copied from the internet (that would require a live web
+// search/AI call, which doesn't work once this app is hosted outside Claude.ai).
+// It only flags stylistic red flags worth a manual look, not proof of copying.
+const TEXTBOOK_PHRASES = [
+  "in conclusion", "is defined as", "refers to the process of", "plays a vital role",
+  "various factors", "it is important to note", "in today's world", "in summary",
+  "plays a crucial role", "in this regard", "with the advent of", "it can be concluded",
+  "furthermore,", "moreover,", "in essence,"
+];
+
+function detectStyleAnomalies(qaLog) {
+  const flags = [];
+  const wordCounts = qaLog.map(qa => (qa.answer || "").trim().split(/\s+/).filter(Boolean).length);
+  const avgWords = wordCounts.reduce((a,b)=>a+b,0) / (wordCounts.length || 1);
+
+  qaLog.forEach((qa, i) => {
+    const text = qa.answer || "";
+    const lower = text.toLowerCase();
+    const wc = wordCounts[i];
+    const reasons = [];
+
+    // Textbook/generic phrasing unlikely in spoken, off-the-cuff sales answers
+    const foundPhrase = TEXTBOOK_PHRASES.find(p => lower.includes(p));
+    if (foundPhrase) reasons.push(`generic textbook phrasing ("${foundPhrase}")`);
+
+    // Punctuation typically left behind by copy-pasting (smart quotes, em-dashes)
+    // when the rest of the candidate's answers don't use this style.
+    const hasSmartPunct = /[“”‘’—]/.test(text);
+    const otherAnswersUseSmartPunct = qaLog.some((other,j) => j !== i && /[“”‘’—]/.test(other.answer || ""));
+    if (hasSmartPunct && !otherAnswersUseSmartPunct) reasons.push("unusual punctuation style vs. their other answers");
+
+    // Answer dramatically longer/more polished than their typical answer length
+    if (avgWords > 0 && wc > avgWords * 2.2 && wc > 30) reasons.push("unusually long/polished compared to their other answers");
+
+    if (reasons.length > 0) {
+      flags.push(`"${qa.question.slice(0,40)}..." — ${reasons.join(", ")}`);
+    }
+  });
+
+  return flags.length > 0 ? flags.join(" | ") : "";
+}
+
 async function finalizeInterview() {
   state.screen = "submitting";
   render();
@@ -984,6 +1029,7 @@ async function finalizeInterview() {
   state.finalResult = { overallScore, categoryScores, verdict, summary };
 
   const copyFlag = await detectCopying(state.qaLog, state.candidate.name);
+  const styleFlag = detectStyleAnomalies(state.qaLog);
 
   const candidateRecord = {
     id: state.candidate.id,
@@ -996,7 +1042,8 @@ async function finalizeInterview() {
     qaLog: state.qaLog,
     finalResult: state.finalResult,
     aiFailureCount: state.aiFailureCount,
-    copyFlag
+    copyFlag,
+    styleFlag
   };
 
   let saveSucceeded = false;
@@ -1033,6 +1080,7 @@ async function loadAllCandidates() {
       aiFailureCount: 0,
       photo: r["Photo"] || "",
       copyFlag: r["Copy flag"] || "",
+      styleFlag: r["Style flag"] || "",
       location: r["Location"] || "",
       finalResult: {
         overallScore: r["Overall score"],
